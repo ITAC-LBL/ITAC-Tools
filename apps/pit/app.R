@@ -11,8 +11,8 @@ library(plotly)
 library(ggrepel)
 library(plotly)
 library(openxlsx)
-#library(shinychat)
-#library(ellmer)
+library(shinychat)
+library(ellmer)
 
 pta <- function(streams, dTmin) {
   streams$CP = streams$q / (abs(streams$tin - streams$tout))
@@ -62,6 +62,42 @@ pta <- function(streams, dTmin) {
     Heat_Cascade = revised_cascade
   ))
 }
+
+# streams: data.frame(name, type = "hot"/"cold", Ts, Tt, CP)  (shifted temps)
+design_above_pinch <- function(hot, cold, T_pinch_hot, dTmin) {
+  
+  a=1
+  hot$CP = hot$q / abs(hot$tout - hot$tin)
+  cold$CP = cold$q / abs(hot$tout - hot$tin)
+  hot  <- subset(hot, tin > T_pinch_hot)
+  cold <- subset(cold, tout > T_pinch_hot - dTmin)
+  
+  # remaining state: current temperature and heat remaining to be exchanged
+  hot$T_cur  <- hot$tin
+  hot$Q_rem  <- hot$CP * (hot$tin - T_pinch_hot)
+  cold$T_cur <- pmax(cold$tin, T_pinch_hot - dTmin)
+  cold$Q_rem <- cold$CP * (cold$tout - cold$T_cur)
+  
+  matches <- list()
+  # work from the pinch outward: hot streams start AT the pinch temperature
+  # so each one needs a partner with CP_c >= CP_h
+  for (h in order(hot$CP, decreasing = TRUE)) {
+    # candidate cold streams satisfying the CP rule, with duty remaining
+    ok <- which(cold$CP >= hot$CP[h] & cold$Q_rem > 1e-9)
+    if (length(ok) == 0) stop("CP rule violated: split a hot stream")
+    c_i <- ok[which.max(cold$Q_rem[ok])]
+    Q   <- min(hot$Q_rem[h], cold$Q_rem[c_i])        # tick-off
+    matches[[length(matches) + 1]] <-
+      data.frame(hot = hot$name[h], cold = cold$name[c_i], Q = Q)
+    hot$Q_rem[h]    <- hot$Q_rem[h]    - Q
+    cold$Q_rem[c_i] <- cold$Q_rem[c_i] - Q
+    # NB: also check ΔTmin at the far end after each match
+  }
+  list(matches = do.call(rbind, matches),
+       heater_duty = sum(cold$Q_rem))   # remaining cold duty -> hot utility
+  matches
+}
+
 interpolate_path <- function(x_seq, y_seq, target_x) {
   for (i in 1:(length(x_seq) - 1)) {
     x1 <- x_seq[i]
@@ -318,8 +354,8 @@ ui <- fluidPage(
                  h3("Step 2: Energy Cost Analysis"),
                  selectInput("fuel_type", "Select Baseline Fuel", c("Natural Gas", "Propane", "Petroleum Coke", "Distillate or Light Fuel Oil", 
                                                                     "Coal", "Diesel", "Motor Gasoline")),
-                 numericInput("ng_cost", "Enter Fuel Cost ($/MMBtu)", min = 0.001, value = 4),
-                 numericInput("elec_cost", "Enter Electricity Cost ($/kW)", min = 0.001, value = 0.10),
+                 numericInput("ng_cost", "Enter Fuel Cost ($/MMBtu)", min = 0.001, value = 10),
+                 numericInput("elec_cost", "Enter Electricity Cost ($/kWh)", min = 0.001, value = 0.10),
                  numericInput("eff_heat", "Enter Efficiency of Thermal Unit (%)", min = 0.001,max = 100, value = 80),
                  numericInput("oper_hours", "Enter Annual Operating Hours", min = 1, value = 8000),
                  actionButton("run3", "Run Economic Analysis"),
@@ -378,21 +414,21 @@ ui <- fluidPage(
   #   bottom = "20px", right = "20px", width = "350px",
   #   fixed = TRUE, draggable = FALSE, style = "z-index: 1000;",
   #   tags$button(
-  #     type = "button", 
-  #     class = "btn btn-primary", 
+  #     type = "button",
+  #     class = "btn btn-primary",
   #     style = "width: 100%; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.3); font-weight: bold; font-size: 16px; padding: 10px;",
-  #     `data-toggle` = "collapse", 
+  #     `data-toggle` = "collapse",
   #     `data-target` = "#chat_collapse_box",
   #     "💬 Chat Assistant"
   #   ),
   #   div(
-  #     id = "chat_collapse_box", 
-  #     class = "collapse", 
+  #     id = "chat_collapse_box",
+  #     class = "collapse",
   #     style = "background: white; border-radius: 8px; padding: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.3); margin-top: 8px;",
-  #     
+  # 
   #     chat_ui(
   #       id = "chat",
-  #       height = "450px", 
+  #       height = "450px",
   #       messages = "**Hello!** Ask me questions about the Pinch Heat Integration Tool."
   #     )
   #   )
@@ -400,24 +436,41 @@ ui <- fluidPage(
 )
 # Server ----
 
+
+
 server <- function(input, output, session) {
   
-  
-  # chat <- ellmer::chat_google_gemini(
-  #   system_prompt = "You are a helpful assistant for the Pinch Heat Integration Tool. Read the user guide to provide context to your answers. Also use general knowledge on the Pinch Analysis."
+  # readRenviron("api.env")
+  # 
+  # api_key <- Sys.getenv("CBORG_API")
+  # 
+  # print(api_key)
+  # 
+  # chat <- chat_openai(
+  #   system_prompt = "You are a helpful assistant for the Pinch Heat Integration Tool. Read the user guide to provide context to your answers. Also use general knowledge on the Pinch Analysis.",
+  #   base_url = "https://api.cborg.lbl.gov",
+  #   api_key = api_key
   # )
+  # 
+  # # chat <- chat_groq(
+  # #   system_prompt = "You are a helpful assistant for the Pinch Heat Integration Tool. Read the user guide to provide context to your answers. Also use general knowledge on the Pinch Analysis.",
+  # #   base_url = "https://api.groq.com/openai/v1",
+  # #   model = "openai/gpt-oss-120b",
+  # #   api_key = api_key
+  # # )
+  # 
   # 
   # chat$chat(
   #   "Here is the official user documentation. Please read this and use it as your primary knowledge base. Do not use numerical values from the user guide as users will have different numbers. Also remember to convert values in $$ to LaTex",
   #   ellmer::content_pdf_file("User Guide for Pinch Heat Integration Tool.pdf"),
   #   echo = "none"
   # )
-  # 
-  # observeEvent(input$chat_user_input, {
-  #   stream <- chat$stream_async(input$chat_user_input)
-  #   chat_append("chat", stream)
-  # })
-  # 
+
+  observeEvent(input$chat_user_input, {
+    stream <- chat$stream_async(input$chat_user_input)
+    chat_append("chat", stream)
+  })
+
   
   excelFilePath <- 'Pinch.xlsx'
   copFilePath <- 'cop_table.xlsx'
@@ -1029,6 +1082,8 @@ server <- function(input, output, session) {
     )
     data
   })
+  
+  
 
   output$myTable <- renderTable({
 
@@ -1039,6 +1094,16 @@ server <- function(input, output, session) {
   output$error1 <- renderText({
     req(hs$c1l > hs$c1h & hs$c2l > hs$c2h)
     "Error: Pinch Temperature too low, can not be achieved"})
+  
+  observe({
+    req(input$file)
+    req(input$pinchdt)
+    needs_heating <- needs_heating()
+    needs_cooling <- needs_cooling()
+    y_coor <-  coor$y_coor
+    p_lab <- coor$p_lab 
+  #  design_above_pinch(needs_cooling, needs_heating, y_coor, input$pinchdt)
+  })
   
   pinch1 <- reactive({
     req(input$file)
@@ -1330,21 +1395,59 @@ server <- function(input, output, session) {
     
     gcc_data_forplot$gcc_table <- gcc_data
     
-    p <- ggplot(gcc_data, aes(x = temp, y = enthalpy)) +
-      geom_line() +  # main line, no hover text here
-      geom_point(aes(
-        text = paste0("Temperature: ", round(temp, 1), " ", t_uni, 
-                      "<br>Q: ", round(enthalpy, 1), " ", q_uni)),
-        alpha = 0  # invisible points just for hover text
+    pinch_row  <- gcc_data[which.min(abs(gcc_data$enthalpy)), ]
+    pinch_temp <- pinch_row$temp
+    
+    gcc_above <- gcc_data[gcc_data$temp >= pinch_temp, ]
+    gcc_below <- gcc_data[gcc_data$temp <= pinch_temp, ]
+    gcc_above$region <- "Needs Heating"
+    gcc_below$region <- "Needs Cooling"
+    gcc_plot <- rbind(gcc_above, gcc_below)
+    
+    densify <- function(df, n = 20) {
+      idx <- seq_len(nrow(df))
+      xo  <- seq(1, nrow(df), length.out = (nrow(df) - 1) * n + 1)
+      data.frame(
+        temp     = approx(idx, df$temp,     xout = xo)$y,
+        enthalpy = approx(idx, df$enthalpy, xout = xo)$y,
+        region   = df$region[1]
+      )
+    }
+    
+    hover_pts <- rbind(densify(gcc_above), densify(gcc_below))
+    
+    p <- ggplot(gcc_plot, aes(x = temp, y = enthalpy, colour = region)) +
+      geom_line(
+        aes(group = region),
+        linewidth = 1,
+        arrow = arrow(length = unit(0.30, "cm"), ends = "last", type = "closed")
+      ) +
+      geom_point(
+        data = hover_pts,
+        aes(text = paste0("Temperature: ", round(temp, 1), " ", t_uni,
+                          "<br>Q: ", round(enthalpy, 1), " ", q_uni)),
+        alpha = 0,
+        show.legend = FALSE
+      ) +
+      geom_vline(xintercept = pinch_temp, linetype = "dotted", color = "black") +
+      scale_color_manual(
+        values = c("Needs Heating" = "blue", "Needs Cooling" = "red"),
+        breaks = c("Needs Cooling", "Needs Heating")  # legend order
       ) +
       theme_bw() +
       ylab(paste0('Q (', q_uni, ')')) +
       xlab(paste0('Temperature (', t_uni, ')')) +
+      labs(color = "Stream Type") +  # legend title
       theme(
         panel.grid.minor = element_line(color = "gray", linewidth = 0.1),
         axis.title = element_text(size = 15),
         axis.text = element_text(size = 15),
-        plot.title = element_text(size = 24)
+        plot.title = element_text(size = 24),
+        legend.position = "bottom",
+        legend.direction = "horizontal",
+        legend.title = element_text(size = 15),
+        legend.text = element_text(size = 15),
+        legend.key.width = unit(1, "cm")
       ) +
       scale_y_continuous(limits = c(y_min_limit, y_max_limit)) +
       scale_x_continuous(limits = c(x_min_limit, x_max_limit)) +
@@ -1357,7 +1460,13 @@ server <- function(input, output, session) {
   
   
   output$gcc_plot <- renderPlotly({
-    ggplotly(gcc_plot(), tooltip = "text")
+    ggplotly(gcc_plot(), tooltip = "text")%>%
+      style(hoverlabel = list(bgcolor = "white")) %>%
+      layout(
+        xaxis = list(showspikes = TRUE),
+        yaxis = list(showspikes = TRUE),
+        legend = list(orientation = "h", x = 0.5, xanchor = "center", y = -0.2)
+      )
   })
   
   output$downloadgcc <- downloadHandler(
@@ -1782,12 +1891,7 @@ server <- function(input, output, session) {
             tsink_out <- (qsink_act/mcp_sink)+tsink_in
             w_in <- qsink_act/cop
             
-            if (t_uni == '°F'){ 
-              tsource_out_c = (tsource_out-32-hxapp)*(5/9)
-              dc <- abs(t_evap_g - tsource_out_c)
-            } else {
-              dc <- abs(t_evap_g - tsource_out +hxapp)
-            }
+            dc <- abs(cop - cop_g)
             if(is.na(dc)){
               tsource_out_act <- NA
               tsink_out_act <- NA
@@ -2217,8 +2321,23 @@ server <- function(input, output, session) {
     
     q_cond_value <- results_hp$Value[results_hp$Metric == "Q,sink"][[1]]
     w_in_value <- results_hp$Value[results_hp$Metric == "W,in"][[1]]
+    q_uni <- results_hp$Units[results_hp$Metric == "Q,sink"][[1]]
     
-    fuel_cost = q_cond_value*ng_price*oper_hours/(input$eff_heat/100)
+    if (q_uni == "MMBtu/hr") {
+      ng_conv = ng_price
+    } else if (q_uni == "kJ/hr") {
+      ng_conv = ng_price/ 1055055.85262
+    } else if (q_uni == "kW") {
+      ng_conv = ng_price / 293.07107
+    } else if (q_uni == "MW") {
+      ng_conv = ng_price*3.412142
+    } else if (q_uni == "MJ/hr") {
+      ng_conv = ng_price*1055.05585
+    } else {
+      ng_conv = ng_price
+    }
+    
+    fuel_cost = q_cond_value*ng_conv*oper_hours/(input$eff_heat/100)
     elec_cost = w_in_value*elec_price*oper_hours
     energy_savings = fuel_cost - elec_cost
     
